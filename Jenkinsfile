@@ -1,46 +1,82 @@
+// Jenkins setup: Git, GitHub, Pipeline (Declarative), Allure Jenkins, and Email Extension plugins.
+// Configure a Pipeline job with a Windows agent labeled "windows"; set REPOSITORY_URL and
+// REPOSITORY_BRANCH below, configure SMTP in Jenkins, and add a GitHub push webhook to
+// https://<jenkins-url>/github-webhook/ (application/json, Push events).
 pipeline {
-    agent any
+    agent {
+        label 'windows'
+    }
+
+    triggers {
+        githubPush()
+    }
 
     parameters {
         choice(
             name: 'Browser',
-            choices: ['All', 'chromium', 'Firefox', 'webKit'],
+            choices: ['All', 'Chromium', 'Firefox', 'WebKit'],
             description: 'Select the browser project to run'
         )
-
         choice(
             name: 'Suite',
-            choices: ['All', 'Smoke', 'Regression'],
+            choices: ['Smoke', 'All', 'Regression'],
             description: 'Select the test suite to run'
         )
-
-        choice(
-            name: 'Branch',
-            choices: ['master', 'Test'],
-            description: 'Select the Git branch to test'
-        )
-
         choice(
             name: 'Headless',
-            choices: ['True', 'False'],
-            description: 'Run the browser in headless mode'
+            choices: ['True (Headless)', 'False (Headed)'],
+            description: 'Select headed or headless browser mode'
         )
     }
 
     environment {
+        REPOSITORY_URL = 'https://github.com/chavan-reshma0041/PlyawrightWebhookPipeline.git'
+        REPOSITORY_BRANCH = 'main'
+        NOTIFICATION_EMAIL = 'chavan.reshma0041@gmail.com'
         CI = 'true'
     }
 
     options {
         skipDefaultCheckout(true)
+        timestamps()
     }
 
     stages {
+        stage('Select Execution Settings') {
+            steps {
+                script {
+                    def isGitHubPush = !currentBuild.getBuildCauses(
+                        'com.cloudbees.jenkins.GitHubPushCause'
+                    ).isEmpty()
+
+                    env.EXECUTION_MODE = isGitHubPush ? 'GitHub push' : 'Manual'
+                    env.SELECTED_BROWSER = isGitHubPush ? 'Chromium' : params.Browser
+                    env.SELECTED_SUITE = isGitHubPush ? 'Smoke' : params.Suite
+                    env.HEADLESS = (isGitHubPush || params.Headless == 'True (Headless)') ? 'true' : 'false'
+                    env.SELECTED_HEADLESS = env.HEADLESS == 'true' ? 'True (Headless)' : 'False (Headed)'
+
+                    currentBuild.description =
+                        "${env.EXECUTION_MODE} | Browser: ${env.SELECTED_BROWSER} | " +
+                        "Suite: ${env.SELECTED_SUITE} | ${env.SELECTED_HEADLESS}"
+
+                    echo "Execution mode: ${env.EXECUTION_MODE}"
+                    echo "Browser: ${env.SELECTED_BROWSER}"
+                    echo "Suite: ${env.SELECTED_SUITE}"
+                    echo "Headless: ${env.SELECTED_HEADLESS} (HEADLESS=${env.HEADLESS})"
+                    echo "Repository: ${env.REPOSITORY_URL}"
+                    echo "Branch: ${env.REPOSITORY_BRANCH}"
+                }
+            }
+        }
+
         stage('Checkout') {
             steps {
                 deleteDir()
-                git branch: params.Branch,
-                    url: 'https://github.com/shahaji96/SauceDemo_Playwright_Framework.git'
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: "*/${env.REPOSITORY_BRANCH}"]],
+                    userRemoteConfigs: [[url: env.REPOSITORY_URL]]
+                ])
             }
         }
 
@@ -51,30 +87,32 @@ pipeline {
             }
         }
 
+        stage('Clean Prior Results') {
+            steps {
+                bat '''
+                    if exist reports rmdir /s /q reports
+                    if exist test-results rmdir /s /q test-results
+                    if exist logs rmdir /s /q logs
+                '''
+            }
+        }
+
         stage('Run Playwright Tests') {
             steps {
                 script {
                     def testArgs = []
 
-                    // Select Test Suite
-                    if (params.Suite == 'Smoke') {
+                    if (env.SELECTED_SUITE == 'Smoke') {
                         testArgs.add('--grep @smoke')
-                    } 
-                    else if (params.Suite == 'Regression') {
+                    } else if (env.SELECTED_SUITE == 'Regression') {
                         testArgs.add('--grep @regression')
                     }
 
-                    // Select Browser
-                    if (params.Browser != 'All') {
-                        testArgs.add("--project=${params.Browser.toLowerCase()}")
+                    if (env.SELECTED_BROWSER != 'All') {
+                        testArgs.add("--project=${env.SELECTED_BROWSER.toLowerCase()}")
                     }
 
-                    // Set Headless Mode
-                    def headlessValue = params.Headless.toLowerCase()
-
-                    withEnv(["HEADLESS=${headlessValue}"]) {
-                        bat 'npm run clean'
-
+                    withEnv(["HEADLESS=${env.HEADLESS}"]) {
                         bat "npx playwright test ${testArgs.join(' ')}"
                     }
                 }
@@ -84,45 +122,56 @@ pipeline {
 
     post {
         always {
-            script {
-                try {
-                    archiveArtifacts(
-                        artifacts: 'playwright-report/**, reports/**, test-results/**, logs/**',
-                        allowEmptyArchive: true
-                    )
-
-                    if (fileExists('reports/allure-results')) {
-                        allure(
-                            includeProperties: false,
-                            jdk: '',
-                            results: [[path: 'reports/allure-results']]
-                        )
-                    } else {
-                        echo 'Allure results were not generated; skipping Allure report publishing.'
-                    }
-                } finally {
-                    try {
-                        emailext(
-                            to: 'shahaji315@gmail.com',
-                            subject: "Playwright ${currentBuild.currentResult}: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
-                            mimeType: 'text/html',
-                            body: """
-                                <p>Playwright pipeline completed with status: <b>${currentBuild.currentResult}</b>.</p>
-                                <p><b>Job:</b> ${env.JOB_NAME}<br>
-                                <b>Build:</b> #${env.BUILD_NUMBER}<br>
-                                <b>Branch:</b> ${params.Branch}<br>
-                                <b>Browser:</b> ${params.Browser}<br>
-                                <b>Suite:</b> ${params.Suite}</p>
-                                <p><a href="${env.BUILD_URL}">Open Jenkins build</a></p>
-                                <p><a href="${env.BUILD_URL}allure/">Open Allure report</a></p>
-                                <p><a href="${env.BUILD_URL}artifact/playwright-report/index.html">Open Playwright HTML report</a></p>
-                            """
-                        )
-                    } catch (Exception emailError) {
-                        echo "Email notification failed: ${emailError.message}. Check the Jenkins Email Extension SMTP configuration."
-                    }
-                }
+            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE', message: 'Allure publishing failed') {
+                allure(
+                    includeProperties: false,
+                    jdk: '',
+                    results: [[path: 'reports/allure-results']]
+                )
             }
+            archiveArtifacts(
+                artifacts: 'reports/**,test-results/**,logs/**',
+                allowEmptyArchive: true
+            )
+        }
+        success {
+            emailext(
+                to: env.NOTIFICATION_EMAIL,
+                subject: "Playwright SUCCESS: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                mimeType: 'text/html',
+                body: """
+                    <p>Playwright build completed successfully.</p>
+                    <p><b>Job:</b> ${env.JOB_NAME}<br>
+                    <b>Build:</b> #${env.BUILD_NUMBER}<br>
+                    <b>Mode:</b> ${env.EXECUTION_MODE}<br>
+                    <b>Branch:</b> ${env.REPOSITORY_BRANCH}<br>
+                    <b>Browser:</b> ${env.SELECTED_BROWSER}<br>
+                    <b>Suite:</b> ${env.SELECTED_SUITE}<br>
+                    <b>Headless:</b> ${env.SELECTED_HEADLESS}</p>
+                    <p><a href="${env.BUILD_URL}">Open Jenkins build</a></p>
+                    <p><a href="${env.BUILD_URL}allure/">Open Allure report</a></p>
+                """
+            )
+        }
+        failure {
+            emailext(
+                to: env.NOTIFICATION_EMAIL,
+                subject: "Playwright FAILURE: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                mimeType: 'text/html',
+                body: """
+                    <p>Playwright build failed.</p>
+                    <p><b>Job:</b> ${env.JOB_NAME}<br>
+                    <b>Build:</b> #${env.BUILD_NUMBER}<br>
+                    <b>Mode:</b> ${env.EXECUTION_MODE ?: 'Unknown'}<br>
+                    <b>Branch:</b> ${env.REPOSITORY_BRANCH}<br>
+                    <b>Browser:</b> ${env.SELECTED_BROWSER ?: 'Unknown'}<br>
+                    <b>Suite:</b> ${env.SELECTED_SUITE ?: 'Unknown'}<br>
+                    <b>Headless:</b> ${env.SELECTED_HEADLESS ?: 'Unknown'}</p>
+                    <p><a href="${env.BUILD_URL}">Open Jenkins build</a></p>
+                    <p><a href="${env.BUILD_URL}allure/">Open Allure report</a></p>
+                    <p><a href="${env.BUILD_URL}console">Open build console</a></p>
+                """
+            )
         }
     }
 }
